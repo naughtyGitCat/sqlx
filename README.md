@@ -128,11 +128,14 @@ Use an explicit list of equivalent `host:port` endpoints for the same logical My
 -   Both skip endpoints in cooldown. After a retryable transport failure while dialing or receiving the initial greeting, the endpoint is skipped for about one second. If all endpoints are cooling down, the attempt fails without dialing.
 -   Explicit server errors, TLS or authentication failures, and errors on established connections do not trigger a switch. Existing connections are not moved, and queries and transactions are not replayed.
 
-To use this feature, depend on the fork rather than the crates.io release (example with Tokio and Rustls):
+To use this feature, declare a Git dependency in `Cargo.toml` rather than installing `sqlx` from crates.io. This example uses Tokio and Rustls and pins the fork to a commit instead of following `main`. The fork requires Rust 1.94 or newer.
 
 ```toml
-[dependencies]
-sqlx = { git = "https://github.com/naughtyGitCat/sqlx.git", branch = "main", default-features = false, features = ["mysql", "runtime-tokio", "tls-rustls-ring"] }
+[dependencies.sqlx]
+git = "https://github.com/naughtyGitCat/sqlx.git"
+rev = "8d1447a5a0dc635fd701703637e30bb86d29f1c6"
+default-features = false
+features = ["mysql", "runtime-tokio", "tls-rustls-ring"]
 ```
 
 Configure it with the native MySQL API:
@@ -153,6 +156,8 @@ async fn connect() -> Result<MySqlPool, sqlx::Error> {
 From a URL, set `endpoints` to a comma-separated list and optionally add `endpoint-strategy=failover`. The list replaces the URL's `host` and `port` and cannot be combined with `socket`.
 
 ## Install
+
+The examples below use the upstream crates.io release. For MySQL endpoint routing, use the [Git dependency above](#fork-differences).
 
 SQLx is compatible with the [`async-std`], [`tokio`], and [`actix`] runtimes; and, the [`native-tls`] and [`rustls`] TLS backends. When adding the dependency, you must choose a runtime feature that is `runtime` + `tls`.
 
