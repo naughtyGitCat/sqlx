@@ -117,6 +117,41 @@ The SQLite driver directly invokes the SQLite3 API via `libsqlite3-sys`, which r
 
 -   `Any` database driver for changing the database driver at runtime. An `AnyPool` connects to the driver indicated by the URL scheme.
 
+## Fork differences
+
+This repository is a fork of [transact-rs/sqlx](https://github.com/transact-rs/sqlx). It adds opt-in endpoint routing to the MySQL driver and works with the existing `MySqlPool`; PostgreSQL and SQLite are unchanged. Single-address behavior is unchanged unless an endpoint list is configured.
+
+Use an explicit list of equivalent `host:port` endpoints for the same logical MySQL database or OceanBase tenant and access role. This is not a role-aware pool: it does not discover endpoints, probe health, or distinguish a writer from a read-only replica.
+
+-   `RoundRobin` (default): rotate the starting endpoint for each new physical connection.
+-   `FailOver` (opt-in): try endpoints in their configured priority order for each new physical connection.
+-   Both skip endpoints in cooldown. After a retryable transport failure while dialing or receiving the initial greeting, the endpoint is skipped for about one second. If all endpoints are cooling down, the attempt fails without dialing.
+-   Explicit server errors, TLS or authentication failures, and errors on established connections do not trigger a switch. Existing connections are not moved, and queries and transactions are not replayed.
+
+To use this feature, depend on the fork rather than the crates.io release (example with Tokio and Rustls):
+
+```toml
+[dependencies]
+sqlx = { git = "https://github.com/naughtyGitCat/sqlx.git", branch = "main", default-features = false, features = ["mysql", "runtime-tokio", "tls-rustls-ring"] }
+```
+
+Configure it with the native MySQL API:
+
+```rust
+use sqlx::mysql::{MySqlConnectOptions, MySqlEndpointStrategy, MySqlPool};
+
+async fn connect() -> Result<MySqlPool, sqlx::Error> {
+    let options = MySqlConnectOptions::new()
+        .username("app")
+        .endpoints(["db1.example.com:3306", "db2.example.com:3306"])?
+        .endpoint_strategy(MySqlEndpointStrategy::FailOver);
+
+    MySqlPool::connect_with(options).await
+}
+```
+
+From a URL, set `endpoints` to a comma-separated list and optionally add `endpoint-strategy=failover`. The list replaces the URL's `host` and `port` and cannot be combined with `socket`.
+
 ## Install
 
 SQLx is compatible with the [`async-std`], [`tokio`], and [`actix`] runtimes; and, the [`native-tls`] and [`rustls`] TLS backends. When adding the dependency, you must choose a runtime feature that is `runtime` + `tls`.
