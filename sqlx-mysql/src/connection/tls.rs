@@ -14,9 +14,18 @@ struct MapStream {
     waiting: VecDeque<Waiting>,
 }
 
-pub(super) async fn maybe_upgrade<S: Socket>(
+pub(super) fn maybe_upgrade<'a, S: Socket>(
+    stream: MySqlStream<S>,
+    options: &'a MySqlConnectOptions,
+    endpoint_host: &'a str,
+) -> futures_util::future::BoxFuture<'a, Result<MySqlStream, Error>> {
+    Box::pin(upgrade(stream, options, endpoint_host))
+}
+
+async fn upgrade<S: Socket>(
     mut stream: MySqlStream<S>,
     options: &MySqlConnectOptions,
+    endpoint_host: &str,
 ) -> Result<MySqlStream, Error> {
     let server_supports_tls = stream.capabilities.contains(Capabilities::SSL);
 
@@ -86,10 +95,7 @@ pub(super) async fn maybe_upgrade<S: Socket>(
 
     tls::handshake(
         stream.socket.into_inner(),
-        options
-            .tls_sni_servername
-            .as_deref()
-            .unwrap_or_else(|| options.host.stripped()),
+        tls_server_name(options, endpoint_host),
         connector,
         MapStream {
             server_version: stream.server_version,
@@ -99,6 +105,17 @@ pub(super) async fn maybe_upgrade<S: Socket>(
         },
     )
     .await
+}
+
+/// Pick the name used for TLS SNI and hostname verification.
+///
+/// An explicitly configured `tls_sni_servername` always wins; otherwise the
+/// host of the endpoint that actually accepted the connection is used.
+fn tls_server_name<'a>(options: &'a MySqlConnectOptions, endpoint_host: &'a str) -> &'a str {
+    options
+        .tls_sni_servername
+        .as_deref()
+        .unwrap_or(endpoint_host)
 }
 
 impl WithSocket for MapStream {
@@ -113,5 +130,26 @@ impl WithSocket for MapStream {
             waiting: self.waiting,
             is_tls: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tls_server_name;
+    use crate::MySqlConnectOptions;
+
+    #[test]
+    fn tls_uses_the_selected_endpoint_unless_sni_is_explicit() {
+        let options = MySqlConnectOptions::new();
+        assert_eq!(
+            tls_server_name(&options, "db2.example.com"),
+            "db2.example.com"
+        );
+
+        let options = options.tls_sni_servername("mysql.example.com");
+        assert_eq!(
+            tls_server_name(&options, "db2.example.com"),
+            "mysql.example.com"
+        );
     }
 }

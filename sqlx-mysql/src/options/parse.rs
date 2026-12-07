@@ -78,12 +78,23 @@ impl MySqlConnectOptions {
                     options = options.socket(&*value);
                 }
 
+                "endpoints" => {
+                    options = options.endpoints(value.split(','))?;
+                }
+
                 "timezone" | "time-zone" => {
                     options = options.timezone(Some(value.to_string()));
                 }
 
                 _ => {}
             }
+        }
+
+        if options.endpoints.is_some() && options.socket.is_some() {
+            return Err(Error::Configuration(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "`endpoints` cannot be combined with `socket`",
+            ))));
         }
 
         Ok(options)
@@ -145,6 +156,17 @@ impl MySqlConnectOptions {
                 .append_pair("socket", &socket.to_string_lossy());
         }
 
+        if let Some(endpoints) = &self.endpoints {
+            let endpoints = endpoints
+                .endpoints()
+                .iter()
+                .map(|endpoint| endpoint.authority())
+                .collect::<Vec<_>>()
+                .join(",");
+
+            url.query_pairs_mut().append_pair("endpoints", &endpoints);
+        }
+
         url
     }
 }
@@ -198,6 +220,68 @@ fn it_parses_timezone() {
         .parse()
         .unwrap();
     assert_eq!(opts.timezone.as_deref(), Some("+08:00"));
+}
+
+#[test]
+fn it_parses_and_round_trips_endpoints() {
+    let url = "mysql://username:password@ignored.example.com:3306/database?endpoints=db1.example.com:3306,db2.example.com:3307";
+    let opts = MySqlConnectOptions::from_str(url).unwrap();
+
+    assert_eq!(
+        opts.build_url()
+            .query_pairs()
+            .into_owned()
+            .collect::<Vec<_>>(),
+        vec![
+            ("ssl-mode".to_string(), "PREFERRED".to_string()),
+            ("charset".to_string(), "utf8mb4".to_string()),
+            ("statement-cache-capacity".to_string(), "100".to_string()),
+            (
+                "endpoints".to_string(),
+                "db1.example.com:3306,db2.example.com:3307".to_string()
+            ),
+        ]
+    );
+
+    // Parsing the rendered URL keeps the same candidate list.
+    let round_tripped = MySqlConnectOptions::from_str(opts.build_url().as_str()).unwrap();
+    assert_eq!(
+        round_tripped
+            .build_url()
+            .query_pairs()
+            .into_owned()
+            .find(|(key, _)| key == "endpoints")
+            .map(|(_, value)| value),
+        Some("db1.example.com:3306,db2.example.com:3307".to_string())
+    );
+}
+
+#[test]
+fn endpoints_are_rejected_with_socket() {
+    let error = MySqlConnectOptions::from_str(
+        "mysql://user:password@localhost/db?endpoints=db.example.com:3306&socket=/tmp/mysql.sock",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("cannot be combined"), "{error}");
+
+    let error = MySqlConnectOptions::from_str(
+        "mysql://user:password@localhost/db?socket=/tmp/mysql.sock&endpoints=db.example.com:3306",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("cannot be combined"), "{error}");
+
+    let error = MySqlConnectOptions::new()
+        .socket("/tmp/mysql.sock")
+        .endpoints(["db.example.com:3306"])
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot be combined"), "{error}");
+}
+
+#[test]
+fn empty_endpoints_are_rejected() {
+    let error =
+        MySqlConnectOptions::from_str("mysql://user:password@localhost/db?endpoints=").unwrap_err();
+    assert!(error.to_string().contains("empty"), "{error}");
 }
 
 #[test]

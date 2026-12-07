@@ -5,10 +5,13 @@ use std::{
 };
 
 mod connect;
+pub(crate) mod endpoints;
 mod parse;
 mod ssl_mode;
 
+use crate::error::Error;
 use crate::{connection::LogSettings, net::tls::CertificateInput};
+use endpoints::EndpointState;
 use sqlx_core::net::tls::TlsConnector;
 pub use ssl_mode::MySqlSslMode;
 
@@ -34,6 +37,33 @@ pub use ssl_mode::MySqlSslMode;
 /// | `ssl-ca` | `None` | Sets the name of a file containing a list of trusted SSL Certificate Authorities. |
 /// | `statement-cache-capacity` | `100` | The maximum number of prepared statements stored in the cache. Set to `0` to disable. |
 /// | `socket` | `None` | Path to the unix domain socket, which will be used instead of TCP if set. |
+/// | `endpoints` | `None` | Comma-separated `host:port` candidates used instead of `host`/`port`. See [the `endpoints` method][Self::endpoints]. |
+///
+/// # Multiple endpoints
+///
+/// By default, a connection is opened to `host:port` (or `socket`). For a
+/// cluster of equivalent MySQL/OceanBase nodes, call
+/// [`endpoints`][Self::endpoints] or set the `endpoints` URL parameter:
+///
+/// ```text
+/// mysql://user:password@ignored.example.com/db?endpoints=db1.example.com:3306,db2.example.com:3306
+/// ```
+///
+/// The list is the complete candidate set: the `host`/`port` in the URL is not
+/// added to it. It cannot be combined with `socket`. On every new physical
+/// connection the driver starts at the next candidate in round-robin order,
+/// tries each available candidate at most once, and skips candidates that
+/// recently failed with a transport error for about one second. Selection is
+/// shared by clones of these options, including those used by a pool.
+///
+/// A candidate can be abandoned only for endpoint-local transport failures
+/// while dialing or receiving the initial greeting. Once a server greeting has
+/// been received, TLS, authentication, and initialization errors are returned
+/// to the caller without trying another endpoint, so a query is never replayed.
+/// Dialing plus the initial greeting is limited to two seconds per candidate and
+/// five seconds per routing pass; a tighter caller timeout still applies. TLS
+/// verification uses the selected endpoint's host unless
+/// [`tls_sni_servername`][Self::tls_sni_servername] is set explicitly.
 ///
 /// # Example
 ///
@@ -84,6 +114,7 @@ pub struct MySqlConnectOptions {
     pub(crate) timezone: Option<String>,
     pub(crate) set_names: bool,
     pub(crate) found_rows: bool,
+    pub(crate) endpoints: Option<Arc<EndpointState>>,
 }
 
 impl Default for MySqlConnectOptions {
@@ -129,6 +160,7 @@ impl MySqlConnectOptions {
             timezone: Some(String::from("+00:00")),
             set_names: true,
             found_rows: true,
+            endpoints: None,
         }
     }
 
@@ -173,6 +205,68 @@ impl MySqlConnectOptions {
     pub fn socket(mut self, path: impl AsRef<Path>) -> Self {
         self.socket = Some(path.as_ref().to_path_buf());
         self
+    }
+
+    /// Configures an explicit list of interchangeable MySQL/OceanBase
+    /// `host:port` endpoints.
+    ///
+    /// When this is set, the list completely replaces [`host`][Self::host] and
+    /// [`port`][Self::port] as the set of addresses to connect to, and cannot
+    /// be combined with [`socket`][Self::socket].
+    ///
+    /// Each entry must be `host:port` with an explicit port in `1..=65535`.
+    /// IPv6 addresses must be bracketed, for example `[::1]:3306`. Duplicate
+    /// endpoints (after canonicalizing hostname case and IP addresses) are
+    /// rejected. An empty list is rejected.
+    ///
+    /// Selection is opt-in and does not change single-host behavior. Each new
+    /// physical connection starts at the next endpoint in round-robin order and
+    /// tries each available endpoint at most once. An endpoint that fails with
+    /// a transport error while dialing or before its greeting is received is
+    /// skipped for about one second. All of this state is shared by clones of
+    /// these options, so a `MySqlPool` and direct `MySqlConnection` calls use
+    /// the same rotation. If all endpoints are cooling down, the attempt
+    /// fails without dialing any of them.
+    ///
+    /// Dialing and receiving the initial greeting take at most two seconds per
+    /// candidate and five seconds per routing attempt, subject to any earlier
+    /// caller or pool deadline. Server errors, TLS verification failures and
+    /// login failures do not advance to another candidate. The selected host
+    /// is used for TLS identity verification unless an explicit SNI name is
+    /// configured. Existing connections, transactions and queries are not
+    /// migrated or replayed.
+    ///
+    /// A MySQL URL can also enable this with
+    /// `?endpoints=db1.example.com:3306,db2.example.com:3306`. Use only
+    /// equivalent endpoints for the same logical database.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use sqlx_mysql::MySqlConnectOptions;
+    ///
+    /// let options = MySqlConnectOptions::new()
+    ///     .username("app")
+    ///     .password("password")
+    ///     .endpoints(["db1.example.com:3306", "db2.example.com:3306"])
+    ///     .unwrap();
+    /// ```
+    pub fn endpoints<I, S>(mut self, endpoints: I) -> Result<Self, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if self.socket.is_some() {
+            return Err(Error::Configuration(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "`endpoints` cannot be combined with `socket`",
+            ))));
+        }
+
+        let endpoints = endpoints::parse_endpoints(endpoints)?;
+
+        self.endpoints = Some(Arc::new(EndpointState::new(endpoints)));
+        Ok(self)
     }
 
     /// Sets the username to connect as.
