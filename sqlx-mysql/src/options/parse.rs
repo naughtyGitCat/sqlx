@@ -3,7 +3,7 @@ use std::str::FromStr;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use sqlx_core::Url;
 
-use crate::{error::Error, MySqlSslMode};
+use crate::{error::Error, MySqlEndpointStrategy, MySqlSslMode};
 
 use super::MySqlConnectOptions;
 
@@ -82,12 +82,25 @@ impl MySqlConnectOptions {
                     options = options.endpoints(value.split(','))?;
                 }
 
+                "endpoint-strategy" => {
+                    options = options.endpoint_strategy(value.parse()?);
+                }
+
                 "timezone" | "time-zone" => {
                     options = options.timezone(Some(value.to_string()));
                 }
 
                 _ => {}
             }
+        }
+
+        // `endpoint-strategy` may appear before or after `endpoints` in the
+        // query string, so validate the combination only after reading all
+        // parameters.
+        if options.endpoint_strategy == MySqlEndpointStrategy::FailOver
+            && options.endpoints.is_none()
+        {
+            return Err(super::endpoints::failover_requires_endpoints());
         }
 
         if options.endpoints.is_some() && options.socket.is_some() {
@@ -165,6 +178,13 @@ impl MySqlConnectOptions {
                 .join(",");
 
             url.query_pairs_mut().append_pair("endpoints", &endpoints);
+        }
+
+        // The default strategy is intentionally omitted so that URLs without an
+        // explicit strategy round-trip unchanged.
+        if self.endpoint_strategy != MySqlEndpointStrategy::RoundRobin {
+            url.query_pairs_mut()
+                .append_pair("endpoint-strategy", &self.endpoint_strategy.to_string());
         }
 
         url
@@ -254,6 +274,87 @@ fn it_parses_and_round_trips_endpoints() {
             .map(|(_, value)| value),
         Some("db1.example.com:3306,db2.example.com:3307".to_string())
     );
+}
+
+#[test]
+fn it_parses_and_round_trips_failover_strategy() {
+    let url = "mysql://username:password@ignored.example.com:3306/database?endpoints=db1.example.com:3306,db2.example.com:3307&endpoint-strategy=failover";
+    let opts = MySqlConnectOptions::from_str(url).unwrap();
+
+    assert_eq!(opts.endpoint_strategy, MySqlEndpointStrategy::FailOver);
+
+    let pairs = opts
+        .build_url()
+        .query_pairs()
+        .into_owned()
+        .collect::<Vec<_>>();
+    assert!(pairs.contains(&("endpoint-strategy".to_string(), "failover".to_string())));
+
+    // Parsing the rendered URL keeps the explicit strategy.
+    let round_tripped = MySqlConnectOptions::from_str(opts.build_url().as_str()).unwrap();
+    assert_eq!(
+        round_tripped.endpoint_strategy,
+        MySqlEndpointStrategy::FailOver
+    );
+}
+
+#[test]
+fn endpoint_strategy_is_case_insensitive_and_order_independent() {
+    // The strategy appears before `endpoints`; it must still be validated
+    // against the complete parameter set.
+    let opts: MySqlConnectOptions = "mysql://user:password@localhost/db?endpoint-strategy=FailOver&endpoints=db.example.com:3306"
+        .parse()
+        .unwrap();
+    assert_eq!(opts.endpoint_strategy, MySqlEndpointStrategy::FailOver);
+
+    let opts: MySqlConnectOptions = "mysql://user:password@localhost/db?endpoints=db.example.com:3306&endpoint-strategy=RoundRobin"
+        .parse()
+        .unwrap();
+    assert_eq!(opts.endpoint_strategy, MySqlEndpointStrategy::RoundRobin);
+}
+
+#[test]
+fn invalid_endpoint_strategy_is_rejected() {
+    let error = MySqlConnectOptions::from_str(
+        "mysql://user:password@localhost/db?endpoints=db.example.com:3306&endpoint-strategy=fail-over",
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("endpoint strategy"), "{error}");
+}
+
+#[test]
+fn failover_without_endpoints_is_rejected() {
+    for url in [
+        "mysql://user:password@localhost/db?endpoint-strategy=failover",
+        // Also rejected when the strategy parameter comes first.
+        "mysql://user:password@localhost/db?endpoint-strategy=failover&socket=/tmp/mysql.sock",
+    ] {
+        let error = MySqlConnectOptions::from_str(url).unwrap_err();
+        assert!(
+            error.to_string().contains("requires an explicit"),
+            "{error}"
+        );
+    }
+
+    // Round-robin without a list is a no-op.
+    let opts: MySqlConnectOptions =
+        "mysql://user:password@localhost/db?endpoint-strategy=round-robin"
+            .parse()
+            .unwrap();
+    assert!(opts.endpoints.is_none());
+}
+
+#[test]
+fn default_url_does_not_add_endpoint_strategy() {
+    let opts = MySqlConnectOptions::from_str(
+        "mysql://user:password@localhost/db?endpoints=db.example.com:3306",
+    )
+    .unwrap();
+
+    assert!(!opts
+        .build_url()
+        .query_pairs()
+        .any(|(key, _)| key.as_ref() == "endpoint-strategy"));
 }
 
 #[test]

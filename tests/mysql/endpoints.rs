@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use sqlx::{Connection, Error};
 use sqlx_core::connection::ConnectOptions;
 use sqlx_core::rt;
-use sqlx_mysql::{MySqlConnectOptions, MySqlSslMode};
+use sqlx_mysql::{MySqlConnectOptions, MySqlEndpointStrategy, MySqlSslMode};
 
 /// Initial MySQL 8.0 greeting, taken verbatim from the protocol unit test.
 const HANDSHAKE: &[u8] = b"\n8.0.18\x00\x19\x00\x00\x00\x114aB0c\x06g\x00\xff\xff\xff\x02\x00\xff\xc7\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00tL\x03s\x0f[4\rl4. \x00caching_sha2_password\x00";
@@ -168,6 +168,136 @@ async fn rotates_the_starting_endpoint_for_each_physical_connection() {
 
     assert_eq!(first.accepts.load(Ordering::SeqCst), 2);
     assert_eq!(second.accepts.load(Ordering::SeqCst), 1);
+}
+
+#[sqlx_macros::test]
+async fn explicit_round_robin_keeps_rotating() {
+    let first = spawn_server(Behavior::Accept);
+    let second = spawn_server(Behavior::Accept);
+
+    let options = base_options()
+        .endpoints([endpoint(&first), endpoint(&second)])
+        .expect("valid endpoints")
+        .endpoint_strategy(MySqlEndpointStrategy::RoundRobin);
+
+    for _ in 0..4 {
+        let conn = options.connect().await.expect("connect");
+        drop(conn);
+    }
+
+    assert_eq!(first.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(second.accepts.load(Ordering::SeqCst), 2);
+}
+
+#[sqlx_macros::test]
+async fn failover_uses_the_first_healthy_endpoint_for_every_new_connection() {
+    let first = spawn_server(Behavior::Accept);
+    let second = spawn_server(Behavior::Accept);
+
+    let options = base_options()
+        .endpoints([endpoint(&first), endpoint(&second)])
+        .expect("valid endpoints")
+        .endpoint_strategy(MySqlEndpointStrategy::FailOver);
+
+    for _ in 0..3 {
+        let conn = options.connect().await.expect("connect");
+        drop(conn);
+    }
+
+    // Failover has no rotating cursor: the first candidate serves every new
+    // physical connection while it is healthy.
+    assert_eq!(first.accepts.load(Ordering::SeqCst), 3);
+    assert_eq!(second.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[sqlx_macros::test]
+async fn failover_strategy_may_be_selected_before_the_endpoint_list() {
+    let first = spawn_server(Behavior::Accept);
+    let second = spawn_server(Behavior::Accept);
+
+    // `endpoint_strategy` is checked only when connecting, so the builder order
+    // must not matter.
+    let options = base_options()
+        .endpoint_strategy(MySqlEndpointStrategy::FailOver)
+        .endpoints([endpoint(&first), endpoint(&second)])
+        .expect("valid endpoints");
+
+    for _ in 0..2 {
+        let conn = options.connect().await.expect("connect");
+        drop(conn);
+    }
+
+    assert_eq!(first.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(second.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[sqlx_macros::test]
+async fn failover_skips_cooling_endpoint_and_tries_it_again_after_expiry() {
+    let flaky = spawn_server(Behavior::CloseBeforeGreeting);
+    let healthy = spawn_server(Behavior::Accept);
+
+    let options = base_options()
+        .endpoints([endpoint(&flaky), endpoint(&healthy)])
+        .expect("valid endpoints")
+        .endpoint_strategy(MySqlEndpointStrategy::FailOver);
+
+    // The preferred endpoint fails before its greeting, so the connection
+    // falls back to the second one.
+    options.connect().await.expect("first connect");
+    // The preferred endpoint is cooling down: connect straight to the fallback.
+    options.connect().await.expect("second connect");
+    options.connect().await.expect("third connect");
+
+    assert_eq!(flaky.accepts.load(Ordering::SeqCst), 1);
+    assert_eq!(healthy.accepts.load(Ordering::SeqCst), 3);
+
+    rt::sleep(Duration::from_millis(1_100)).await;
+
+    // The cooldown has expired, so the preferred endpoint is tried first again
+    // and failed over from on the next new connection.
+    options.connect().await.expect("fourth connect");
+    assert_eq!(flaky.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(healthy.accepts.load(Ordering::SeqCst), 4);
+
+    // The failed retry cooled it down again; the fallback serves the next
+    // connection.
+    options.connect().await.expect("fifth connect");
+    assert_eq!(flaky.accepts.load(Ordering::SeqCst), 2);
+    assert_eq!(healthy.accepts.load(Ordering::SeqCst), 5);
+}
+
+#[sqlx_macros::test]
+async fn failover_without_endpoints_fails_before_dialing() {
+    let server = spawn_server(Behavior::Accept);
+
+    let options = base_options()
+        .host("127.0.0.1")
+        .port(server.addr.port())
+        .endpoint_strategy(MySqlEndpointStrategy::FailOver);
+
+    let error = options.connect().await.unwrap_err();
+    assert!(
+        error.to_string().contains("requires an explicit"),
+        "{error}"
+    );
+
+    // The configuration error is raised before any connection attempt.
+    assert_eq!(server.accepts.load(Ordering::SeqCst), 0);
+}
+
+#[sqlx_macros::test]
+async fn round_robin_without_endpoints_is_a_no_op() {
+    let server = spawn_server(Behavior::Accept);
+
+    let options = base_options()
+        .host("127.0.0.1")
+        .port(server.addr.port())
+        .endpoint_strategy(MySqlEndpointStrategy::RoundRobin);
+
+    let conn = options.connect().await.expect("connect");
+    drop(conn);
+
+    assert_eq!(server.accepts.load(Ordering::SeqCst), 1);
 }
 
 #[sqlx_macros::test]

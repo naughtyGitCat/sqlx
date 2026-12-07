@@ -12,6 +12,7 @@ mod ssl_mode;
 use crate::error::Error;
 use crate::{connection::LogSettings, net::tls::CertificateInput};
 use endpoints::EndpointState;
+pub use endpoints::MySqlEndpointStrategy;
 use sqlx_core::net::tls::TlsConnector;
 pub use ssl_mode::MySqlSslMode;
 
@@ -38,6 +39,7 @@ pub use ssl_mode::MySqlSslMode;
 /// | `statement-cache-capacity` | `100` | The maximum number of prepared statements stored in the cache. Set to `0` to disable. |
 /// | `socket` | `None` | Path to the unix domain socket, which will be used instead of TCP if set. |
 /// | `endpoints` | `None` | Comma-separated `host:port` candidates used instead of `host`/`port`. See [the `endpoints` method][Self::endpoints]. |
+/// | `endpoint-strategy` | `round-robin` | Candidate selection order: `round-robin` or `failover`. See [the `endpoint_strategy` method][Self::endpoint_strategy]. |
 ///
 /// # Multiple endpoints
 ///
@@ -51,10 +53,26 @@ pub use ssl_mode::MySqlSslMode;
 ///
 /// The list is the complete candidate set: the `host`/`port` in the URL is not
 /// added to it. It cannot be combined with `socket`. On every new physical
-/// connection the driver starts at the next candidate in round-robin order,
-/// tries each available candidate at most once, and skips candidates that
-/// recently failed with a transport error for about one second. Selection is
-/// shared by clones of these options, including those used by a pool.
+/// connection the driver tries each available candidate at most once and skips
+/// candidates that recently failed with a transport error for about one second.
+/// Selection is shared by clones of these options, including those used by a
+/// pool.
+///
+/// The order in which candidates are tried is controlled by
+/// [`endpoint_strategy`][Self::endpoint_strategy] or the
+/// `endpoint-strategy` URL parameter:
+///
+/// * `round-robin` (the default) starts each new connection at the next
+///   candidate in rotation, evenly spreading new connections across the list.
+/// * `failover` always starts at the first configured candidate and falls back
+///   through the list in priority order. It never rotates: the first healthy
+///   candidate is used for every new connection.
+///
+/// Both strategies apply the same one-second cooldown to candidates that fail
+/// with a transport error while dialing or before their greeting. When an
+/// earlier candidate's cooldown expires, the next new connection tries it again;
+/// existing sessions are not moved or replayed. The list should therefore only
+/// contain equivalent endpoints for the same logical database.
 ///
 /// A candidate can be abandoned only for endpoint-local transport failures
 /// while dialing or receiving the initial greeting. Once a server greeting has
@@ -115,6 +133,7 @@ pub struct MySqlConnectOptions {
     pub(crate) set_names: bool,
     pub(crate) found_rows: bool,
     pub(crate) endpoints: Option<Arc<EndpointState>>,
+    pub(crate) endpoint_strategy: MySqlEndpointStrategy,
 }
 
 impl Default for MySqlConnectOptions {
@@ -161,6 +180,7 @@ impl MySqlConnectOptions {
             set_names: true,
             found_rows: true,
             endpoints: None,
+            endpoint_strategy: MySqlEndpointStrategy::RoundRobin,
         }
     }
 
@@ -219,14 +239,17 @@ impl MySqlConnectOptions {
     /// endpoints (after canonicalizing hostname case and IP addresses) are
     /// rejected. An empty list is rejected.
     ///
-    /// Selection is opt-in and does not change single-host behavior. Each new
-    /// physical connection starts at the next endpoint in round-robin order and
-    /// tries each available endpoint at most once. An endpoint that fails with
-    /// a transport error while dialing or before its greeting is received is
-    /// skipped for about one second. All of this state is shared by clones of
-    /// these options, so a `MySqlPool` and direct `MySqlConnection` calls use
-    /// the same rotation. If all endpoints are cooling down, the attempt
-    /// fails without dialing any of them.
+    /// Selection is opt-in and does not change single-host behavior. The order
+    /// in which candidates are tried is controlled by
+    /// [`endpoint_strategy`][Self::endpoint_strategy]; the default,
+    /// [`RoundRobin`][MySqlEndpointStrategy::RoundRobin], starts each new
+    /// physical connection at the next endpoint in rotation. Each available
+    /// endpoint is tried at most once per connection. An endpoint that fails
+    /// with a transport error while dialing or before its greeting is received
+    /// is skipped for about one second. All of this state is shared by clones
+    /// of these options, so a `MySqlPool` and direct `MySqlConnection` calls
+    /// use the same selection state. If all endpoints are cooling down, the
+    /// attempt fails without dialing any of them.
     ///
     /// Dialing and receiving the initial greeting take at most two seconds per
     /// candidate and five seconds per routing attempt, subject to any earlier
@@ -267,6 +290,38 @@ impl MySqlConnectOptions {
 
         self.endpoints = Some(Arc::new(EndpointState::new(endpoints)));
         Ok(self)
+    }
+
+    /// Selects how new physical connections choose among the configured
+    /// [`endpoints`][Self::endpoints].
+    ///
+    /// [`RoundRobin`][MySqlEndpointStrategy::RoundRobin] is the default and
+    /// starts each new connection at the next endpoint in rotation.
+    /// [`FailOver`][MySqlEndpointStrategy::FailOver] always starts at the first
+    /// configured endpoint and falls back through the list in priority order,
+    /// skipping endpoints that are cooling down after a recent transport
+    /// failure. Failover does not rotate and does not move existing sessions.
+    ///
+    /// `FailOver` requires an explicit endpoint list. Because the builder
+    /// methods can be called in either order, that requirement is checked when
+    /// connecting rather than here.
+    ///
+    /// This can also be set with the `endpoint-strategy` URL parameter, for
+    /// example `?endpoints=db1.example.com:3306,db2.example.com:3306&endpoint-strategy=failover`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use sqlx_mysql::{MySqlConnectOptions, MySqlEndpointStrategy};
+    ///
+    /// let options = MySqlConnectOptions::new()
+    ///     .endpoints(["db1.example.com:3306", "db2.example.com:3306"])
+    ///     .unwrap()
+    ///     .endpoint_strategy(MySqlEndpointStrategy::FailOver);
+    /// ```
+    pub fn endpoint_strategy(mut self, strategy: MySqlEndpointStrategy) -> Self {
+        self.endpoint_strategy = strategy;
+        self
     }
 
     /// Sets the username to connect as.

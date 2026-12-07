@@ -2,7 +2,9 @@ use crate::common::StatementCache;
 use crate::connection::{tls, MySqlConnectionInner, MySqlStream, MAX_PACKET_SIZE};
 use crate::error::Error;
 use crate::net::{Socket, SocketIntoBox, WithSocket};
-use crate::options::endpoints::{EndpointState, MySqlEndpoint};
+use crate::options::endpoints::{
+    failover_requires_endpoints, EndpointState, MySqlEndpoint, MySqlEndpointStrategy,
+};
 use crate::protocol::connect::{
     AuthSwitchRequest, AuthSwitchResponse, Handshake, HandshakeResponse,
 };
@@ -25,6 +27,14 @@ const ENDPOINT_ROUTE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl MySqlConnection {
     pub(crate) async fn establish(options: &MySqlConnectOptions) -> Result<Self, Error> {
+        // A typed builder may call `endpoint_strategy` before `endpoints`, so
+        // the requirement is enforced here, before any dialing happens.
+        if options.endpoint_strategy == MySqlEndpointStrategy::FailOver
+            && options.endpoints.is_none()
+        {
+            return Err(failover_requires_endpoints());
+        }
+
         if options.endpoints.is_some() && options.socket.is_some() {
             return Err(Error::Configuration(Box::new(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -84,7 +94,7 @@ async fn receive_routed_greeting<'a>(
     endpoints: &'a EndpointState,
 ) -> Result<(MySqlStream, Handshake, &'a MySqlEndpoint), Error> {
     let deadline = Instant::now() + ENDPOINT_ROUTE_TIMEOUT;
-    let plan = endpoints.plan();
+    let plan = endpoints.plan(options.endpoint_strategy);
     let skipped = endpoints.endpoint_count() - plan.len();
 
     if plan.is_empty() {

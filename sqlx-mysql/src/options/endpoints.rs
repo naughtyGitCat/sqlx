@@ -4,7 +4,9 @@
 //! single `host`/`port` (or Unix socket) exactly as before.
 
 use std::collections::HashSet;
+use std::fmt::{self, Formatter};
 use std::net::IpAddr;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -15,6 +17,57 @@ use crate::error::Error;
 
 /// How long an endpoint that failed with a transport error is skipped.
 pub(crate) const COOLDOWN: Duration = Duration::from_secs(1);
+
+/// How a new physical connection chooses among configured endpoints.
+///
+/// The strategy only changes candidate selection. It does not add health
+/// checks, weights or discovery, and it never moves an existing session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MySqlEndpointStrategy {
+    /// Start at the next endpoint in round-robin order.
+    ///
+    /// This is the default and matches the behavior when no endpoint list is
+    /// configured.
+    #[default]
+    RoundRobin,
+
+    /// Always start at the first configured endpoint and fall back through the
+    /// list in priority order, skipping endpoints that are cooling down after
+    /// a recent transport failure.
+    FailOver,
+}
+
+impl fmt::Display for MySqlEndpointStrategy {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RoundRobin => "round-robin",
+            Self::FailOver => "failover",
+        })
+    }
+}
+
+impl FromStr for MySqlEndpointStrategy {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Error> {
+        // Deliberately no trimming: the canonical wire values have no
+        // whitespace. `RoundRobin` (camel case, no hyphen) is accepted as an
+        // alias because that is how the enum variant is spelled in Rust.
+        match value.to_ascii_lowercase().as_str() {
+            "round-robin" | "roundrobin" => Ok(Self::RoundRobin),
+            "failover" => Ok(Self::FailOver),
+            _ => Err(config_error(format!(
+                "invalid MySQL endpoint strategy `{value}`; expected `round-robin` or `failover`"
+            ))),
+        }
+    }
+}
+
+/// The error for selecting [`MySqlEndpointStrategy::FailOver`] without a
+/// candidate list.
+pub(crate) fn failover_requires_endpoints() -> Error {
+    config_error("the `failover` endpoint strategy requires an explicit `endpoints` list")
+}
 
 /// One selectable `host:port` candidate.
 #[derive(Debug, Clone)]
@@ -275,22 +328,28 @@ impl EndpointState {
 
     /// Compute the candidate order for one new physical connection.
     ///
-    /// The cursor advances once per invocation, independent of how many
-    /// candidates are actually attempted. Endpoints that are cooling down are
+    /// For [`MySqlEndpointStrategy::RoundRobin`] the cursor advances once per
+    /// invocation, independent of how many candidates are actually attempted.
+    /// [`MySqlEndpointStrategy::FailOver`] keeps the configured priority order
+    /// and does not touch the cursor. Endpoints that are cooling down are
     /// omitted. The lock is only held while reading the cooldown timestamps;
     /// network I/O never happens under it.
-    pub(crate) fn plan(&self) -> Vec<usize> {
-        self.plan_at(Instant::now())
+    pub(crate) fn plan(&self, strategy: MySqlEndpointStrategy) -> Vec<usize> {
+        self.plan_at(strategy, Instant::now())
     }
 
-    fn plan_at(&self, now: Instant) -> Vec<usize> {
+    fn plan_at(&self, strategy: MySqlEndpointStrategy, now: Instant) -> Vec<usize> {
         let len = self.endpoints.len();
 
         if len == 0 {
             return Vec::new();
         }
 
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
+        let start = match strategy {
+            MySqlEndpointStrategy::RoundRobin => self.next.fetch_add(1, Ordering::Relaxed) % len,
+            MySqlEndpointStrategy::FailOver => 0,
+        };
+
         let cooldowns = self
             .cooldowns
             .lock()
@@ -395,10 +454,41 @@ mod tests {
     fn rotation_advances_once_per_plan() {
         let state = EndpointState::new(parse_endpoints(["a:1", "b:2", "c:3"]).unwrap());
 
-        assert_eq!(state.plan_at(Instant::now()), vec![0, 1, 2]);
-        assert_eq!(state.plan_at(Instant::now()), vec![1, 2, 0]);
-        assert_eq!(state.plan_at(Instant::now()), vec![2, 0, 1]);
-        assert_eq!(state.plan_at(Instant::now()), vec![0, 1, 2]);
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::RoundRobin, Instant::now()),
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::RoundRobin, Instant::now()),
+            vec![1, 2, 0]
+        );
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::RoundRobin, Instant::now()),
+            vec![2, 0, 1]
+        );
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::RoundRobin, Instant::now()),
+            vec![0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn failover_keeps_priority_order_and_does_not_advance_the_cursor() {
+        let state = EndpointState::new(parse_endpoints(["a:1", "b:2", "c:3"]).unwrap());
+
+        for _ in 0..4 {
+            assert_eq!(
+                state.plan_at(MySqlEndpointStrategy::FailOver, Instant::now()),
+                vec![0, 1, 2]
+            );
+        }
+
+        // The failover plans did not move the round-robin cursor, which still
+        // starts from the first candidate.
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::RoundRobin, Instant::now()),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]
@@ -408,9 +498,76 @@ mod tests {
 
         state.cool_down_at(0, now);
 
-        assert_eq!(state.plan_at(now), vec![1]);
-        assert_eq!(state.plan_at(now + COOLDOWN / 2), vec![1]);
-        assert_eq!(state.plan_at(now + COOLDOWN), vec![0, 1]);
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::RoundRobin, now),
+            vec![1]
+        );
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::RoundRobin, now + COOLDOWN / 2),
+            vec![1]
+        );
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::RoundRobin, now + COOLDOWN),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn failover_skips_cooling_endpoint_and_fails_back_after_expiry() {
+        let state = EndpointState::new(parse_endpoints(["a:1", "b:2"]).unwrap());
+        let now = Instant::now();
+
+        state.cool_down_at(0, now);
+
+        // The preferred endpoint is skipped while cooling down...
+        assert_eq!(state.plan_at(MySqlEndpointStrategy::FailOver, now), vec![1]);
+        // ...and is tried first again once the cooldown expires.
+        assert_eq!(
+            state.plan_at(MySqlEndpointStrategy::FailOver, now + COOLDOWN),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn parses_canonical_and_case_insensitive_strategies() {
+        for value in ["round-robin", "ROUND-ROBIN", "RoundRobin", "roundrobin"] {
+            assert_eq!(
+                value.parse::<MySqlEndpointStrategy>().unwrap(),
+                MySqlEndpointStrategy::RoundRobin,
+                "{value}"
+            );
+        }
+
+        for value in ["failover", "FailOver", "FAILOVER"] {
+            assert_eq!(
+                value.parse::<MySqlEndpointStrategy>().unwrap(),
+                MySqlEndpointStrategy::FailOver,
+                "{value}"
+            );
+        }
+
+        for value in [
+            "fail-over",
+            "round_robin",
+            "roundrobin ",
+            " failover",
+            "primary",
+        ] {
+            assert!(
+                value.parse::<MySqlEndpointStrategy>().is_err(),
+                "expected `{value}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn strategy_display_uses_canonical_strings() {
+        assert_eq!(MySqlEndpointStrategy::RoundRobin.to_string(), "round-robin");
+        assert_eq!(MySqlEndpointStrategy::FailOver.to_string(), "failover");
+        assert_eq!(
+            MySqlEndpointStrategy::default(),
+            MySqlEndpointStrategy::RoundRobin
+        );
     }
 
     #[test]
@@ -430,7 +587,14 @@ mod tests {
         state.cool_down_at(0, now);
         state.cool_down_at(1, now);
 
-        assert!(state.plan_at(now).is_empty());
-        assert_eq!(state.plan_at(now + COOLDOWN).len(), 2);
+        assert!(state
+            .plan_at(MySqlEndpointStrategy::RoundRobin, now)
+            .is_empty());
+        assert_eq!(
+            state
+                .plan_at(MySqlEndpointStrategy::RoundRobin, now + COOLDOWN)
+                .len(),
+            2
+        );
     }
 }
